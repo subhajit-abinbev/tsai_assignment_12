@@ -4,6 +4,8 @@ import math
 import time
 import inspect
 from dataclasses import dataclass
+from typing import Optional
+
 import torch
 import torch.nn as nn
 from torch.nn import functional as F
@@ -53,7 +55,7 @@ class MLP(nn.Module):
         self.c_fc    = nn.Linear(config.n_embd, 4 * config.n_embd)
         self.gelu    = nn.GELU(approximate='tanh')
         self.c_proj  = nn.Linear(4 * config.n_embd, config.n_embd)
-        self.c_proj.NANOGPT_SCALE_INIT = 1
+        self.c_proj.NANGPT_SCALE_INIT = 1
 
     def forward(self, x):
         x = self.c_fc(x)
@@ -187,101 +189,180 @@ class GPT(nn.Module):
 
         return model
 
-# model = GPT.from_pretrained('gpt2')
-
-device = 'cpu'
-if torch.cuda.is_available():
-    device = 'cuda'
-elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
-    device = "mps"
-print(f"using device: {device}")
-
-# SEED
-torch.manual_seed(1337)
-if torch.cuda.is_available():
-    torch.cuda.manual_seed(1337)
-
-# STOP
-num_return_sequences = 5
-max_length = 30
-
-
-
 import tiktoken
 
+
+def get_device():
+    if torch.cuda.is_available():
+        return 'cuda'
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        return 'mps'
+    return 'cpu'
+
+
+def set_seed(seed: int = 1337):
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(seed)
+
+
 class DataLoaderLite:
-    def __init__(self, B, T):
+    def __init__(self, B, T, data_path='input.txt', encoder=None):
         self.B = B
         self.T = T
+        self.data_path = data_path
+        self.encoder = encoder or tiktoken.get_encoding('gpt2')
 
         # at init load tokens from disk and store them in memory
-        with open('input.txt', 'r') as f:
+        with open(self.data_path, 'r', encoding='utf-8') as f:
             text = f.read()
-        enc = tiktoken.get_encoding('gpt2') 
-        tokens = enc.encode(text)
-        self.tokens = torch.tensor(tokens)
+        tokens = self.encoder.encode(text)
+        self.tokens = torch.tensor(tokens, dtype=torch.long)
         print(f'loaded {len(self.tokens)} tokens')
         print(f'1 epoch = {len(self.tokens) // (B * T)} batches')
 
         # state
         self.current_position = 0
-    
+
     def next_batch(self):
         B, T = self.B, self.T
         buf = self.tokens[self.current_position: self.current_position + B * T + 1]
-        x = (buf[:-1]).view(B, T) # inputs
-        y = (buf[1:]).view(B, T) # targets
-        # advance the position in the tensor
-        self.current_position += B*T
-        # if loading the next batch would be out of bounds, reset
+        x = (buf[:-1]).view(B, T)  # inputs
+        y = (buf[1:]).view(B, T)  # targets
+        self.current_position += B * T
         if self.current_position + (B * T + 1) > len(self.tokens):
             self.current_position = 0
         return x, y
 
 
-model = GPT(GPTConfig())
-model.to(device)
-
-train_loader = DataLoaderLite(B = 4, T = 32)
-
-# NEW CODE
-optimizer = torch.optim.AdamW(model.parameters(), lr = 3e-4)
-for i in range(50):
-    x, y = train_loader.next_batch()
-    x, y = x.to(device), y.to(device)
-    optimizer.zero_grad()
-    logits, loss = model(x, y)
-    loss.backward()
-    optimizer.step()
-    print(f'step{i}, loss: {loss.item()}')
+def count_params(model):
+    return sum(p.numel() for p in model.parameters())
 
 
-print(loss)
-import sys; sys.exit(0)
+def load_tokenizer():
+    return tiktoken.get_encoding('gpt2')
 
-torch.manual_seed(42)
-torch.cuda.manual_seed(42)
-while x.size(1) < max_length:
-    # forward the model to get the logits
+
+def load_model(checkpoint_path: str, device: Optional[str] = None):
+    device = device or get_device()
+    model = GPT(GPTConfig())
+    state_dict = torch.load(checkpoint_path, map_location=device)
+    model.load_state_dict(state_dict)
+    model.to(device)
+    model.eval()
+    return model
+
+
+def generate_text(
+    model: GPT,
+    tokenizer,
+    prompt: str,
+    max_new_tokens: int = 30,
+    temperature: float = 1.0,
+    top_k: Optional[int] = 50,
+    num_return_sequences: int = 1,
+    device: Optional[str] = None,
+):
+    device = device or next(model.parameters()).device
+    model.eval()
+
+    prompt_tokens = tokenizer.encode(prompt)
+    if len(prompt_tokens) == 0:
+        prompt_tokens = [tokenizer.eot_token or 50256]
+    x_gen = torch.tensor(prompt_tokens, dtype=torch.long, device=device).unsqueeze(0)
+    x_gen = x_gen.repeat(num_return_sequences, 1)
+
+    max_total_length = min(model.config.block_size, x_gen.size(1) + max_new_tokens)
+
     with torch.no_grad():
-        logits = model(x)[0] # (B, T, vocab_size)
-        # take the logits at the last position
-        logits = logits[:, -1, :] # (B, vocab_size)
-        # get the probabilities
-        probs = F.softmax(logits, dim=-1)
-        # do top-k sampling of 50 (huggingface pipeline default)
-        # topk_probs here becomes (5, 50), topk_indices is (5, 50)
-        topk_probs, topk_indices = torch.topk(probs, 50, dim=-1)
-        # select a token from the top-k probabilities
-        # note: multinomial does not demand the input to sum to 1
-        ix = torch.multinomial(topk_probs, 1) # (B, 1)
-        # gather the corresponding indices
-        xcol = torch.gather(topk_indices, -1, ix) # (B, 1)
-        # append to the sequence
-        x = torch.cat((x, xcol), dim=1)
+        while x_gen.size(1) < max_total_length:
+            logits, _ = model(x_gen)
+            logits = logits[:, -1, :]
+            if temperature != 1.0:
+                logits = logits / temperature
+            probs = F.softmax(logits, dim=-1)
+            if top_k is not None and top_k > 0:
+                topk_probs, topk_indices = torch.topk(probs, top_k, dim=-1)
+                ix = torch.multinomial(topk_probs, 1)
+                next_token = torch.gather(topk_indices, -1, ix)
+            else:
+                next_token = torch.multinomial(probs, 1)
+            x_gen = torch.cat([x_gen, next_token], dim=1)
 
-# print the generated text
-for i in range(num_return_sequences):
-    tokens = x[i, :max_length].tolist()
-    decoded = enc.decode(tokens)
-    print(">", decoded)
+    return [tokenizer.decode(seq.tolist()) for seq in x_gen]
+
+
+def train_model(
+    target_loss: float = 0.09999,
+    max_steps: int = 200000,
+    batch_size: int = 32,
+    block_size: int = 128,
+    lr: float = 3e-4,
+    checkpoint_path: str = 'model.pt',
+    device: Optional[str] = None,
+    data_path: str = 'input.txt',
+):
+    device = device or get_device()
+    print(f"using device: {device}")
+    set_seed(1337)
+
+    model = GPT(GPTConfig())
+    model.to(device)
+
+    train_loader = DataLoaderLite(B=batch_size, T=block_size, data_path=data_path, encoder=load_tokenizer())
+    optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
+
+    print(f'param_count={count_params(model):,}')
+
+    final_loss = None
+    for step in range(max_steps):
+        model.train()
+        x, y = train_loader.next_batch()
+        x, y = x.to(device), y.to(device)
+        optimizer.zero_grad()
+        logits, loss = model(x, y)
+        loss.backward()
+        optimizer.step()
+        final_loss = loss.item()
+        if step % 10 == 0:
+            print(f'step {step}, loss {final_loss:.6f}')
+        if final_loss < target_loss:
+            print(f'Target loss reached at step {step}: {final_loss:.6f}')
+            break
+
+    if final_loss is None:
+        raise RuntimeError('Training loop did not execute any steps')
+
+    os.makedirs(os.path.dirname(checkpoint_path) or '.', exist_ok=True)
+    torch.save(model.state_dict(), checkpoint_path)
+    print(f'final loss: {final_loss:.6f}')
+    print(f'Saved checkpoint to {checkpoint_path}')
+
+    model.eval()
+    return model, final_loss
+
+
+def main():
+    device = get_device()
+    tokenizer = load_tokenizer()
+
+    model, _ = train_model(device=device)
+
+    set_seed(42)
+    custom_prompt = "The quick brown fox"
+    samples = generate_text(
+        model,
+        tokenizer,
+        custom_prompt,
+        max_new_tokens=30,
+        temperature=1.0,
+        top_k=50,
+        num_return_sequences=5,
+        device=device,
+    )
+    for text in samples:
+        print(">", text)
+
+
+if __name__ == "__main__":
+    main()
